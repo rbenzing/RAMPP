@@ -7,6 +7,8 @@ use crate::process::{spawn_service, ServiceProcess};
 use crate::state::{AppState, PersistedState, RampConfig, Service};
 use crossbeam_channel::Sender;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 /// Per-service runtime handles.
 struct ServiceHandles {
@@ -26,6 +28,19 @@ struct ServiceHandles {
     /// is what actually distinguishes "was listening and serving" from "we
     /// merely tried to start it and it may have failed to bind."
     became_ready: bool,
+    /// Set by the watcher thread itself, right before it returns via its
+    /// bind-failure diagnosis path — the one exit path that sends
+    /// `Event::PortUnavailable` instead of a real `Event::ProcessExit`. Every
+    /// other watcher exit (natural exit, or responding to a kill signal)
+    /// always sends a real `ProcessExit` first. `do_kill` uses this to tell
+    /// "the watcher already finished, but nothing terminal is actually
+    /// coming" apart from "the watcher already finished after sending a real
+    /// terminal event" — the two look identical via `watcher_join.is_finished()`
+    /// alone, but only the former needs a synthesized `ProcessExit` to avoid a
+    /// stuck `Stopping` state; synthesizing for the latter too would race the
+    /// real event already in flight and land a second, spurious terminal
+    /// event on whatever the first one already resolved.
+    exited_without_process_exit: Arc<AtomicBool>,
 }
 
 /// Executor translates SideEffects into real I/O. Owns all live process/thread handles.
@@ -106,6 +121,7 @@ impl Executor {
                 health_stop_tx: None,
                 health_join: None,
                 became_ready: false,
+                exited_without_process_exit: Arc::new(AtomicBool::new(false)),
             }
         });
         // The event loop calls this exactly when `svc` first transitions to
@@ -178,8 +194,10 @@ impl Executor {
         match spawn_service(svc, &self.config, port, self.tx.clone()) {
             Ok(proc) => {
                 let tx = self.tx.clone();
+                let exited_without_process_exit = Arc::new(AtomicBool::new(false));
+                let watcher_flag = exited_without_process_exit.clone();
                 let join = std::thread::spawn(move || {
-                    watcher(proc, tx, kill_rx, error_log, port, log_offset)
+                    watcher(proc, tx, kill_rx, error_log, port, log_offset, watcher_flag)
                 });
                 self.handles.insert(
                     svc,
@@ -189,6 +207,7 @@ impl Executor {
                         health_stop_tx: None,
                         health_join: None,
                         became_ready: false,
+                        exited_without_process_exit,
                     },
                 );
             }
@@ -300,11 +319,16 @@ impl Executor {
     /// handle was found and processed, `false` when there was nothing to do —
     /// which happens whenever a service never successfully finished spawning
     /// (a port conflict, a user-owned-config-file block, a reconcile failure,
-    /// or `spawn_service` itself returning `Err` all leave no handle behind).
-    /// Callers that dispatch `KillService` expecting a real process teardown
-    /// (see `execute`'s `SideEffect::KillService` arm) use this to detect that
-    /// case and resolve it themselves — `do_kill` has no other way to tell
-    /// anyone.
+    /// or `spawn_service` itself returning `Err` all leave no handle behind)
+    /// — OR when a handle existed but its watcher already exited via the
+    /// bind-failure diagnosis path, which sends `PortUnavailable` instead of
+    /// a real `ProcessExit` and leaves the handle behind for nobody to clean
+    /// up. Both cases mean the same thing to a caller expecting a real
+    /// process teardown: nothing terminal is actually coming from this
+    /// handle. Callers that dispatch `KillService` (see `execute`'s
+    /// `SideEffect::KillService` arm) use `false` to detect that and
+    /// synthesize a `ProcessExit` themselves — `do_kill` has no other way to
+    /// tell anyone.
     fn do_kill(&mut self, svc: Service, state: &AppState) -> bool {
         self.do_stop_health(svc);
 
@@ -364,7 +388,23 @@ impl Executor {
             if let Some(join) = h.watcher_join {
                 let _ = join.join();
             }
-            true
+
+            // Checked only now, AFTER the join above: reading this any earlier
+            // would race the watcher's diagnosis (a log-tail file read, not
+            // instantaneous) — a read that lands before the watcher has set it
+            // would wrongly conclude "a real teardown happened" even though the
+            // watcher is still on its way to sending PortUnavailable instead.
+            // `join()` only returns once the watcher thread has fully exited,
+            // and Rust's `JoinHandle::join()` guarantees every write the
+            // terminated thread made — including this flag — is visible here
+            // afterward. If it took the bind-failure exit path, it already
+            // sent PortUnavailable instead of a real ProcessExit and nothing
+            // else is coming, so this must be reported exactly like "no
+            // handle" so the caller synthesizes the terminal event this
+            // handle will otherwise never produce. (A handle with no watcher
+            // at all — e.g. `start_health_check`'s placeholder — never sets
+            // this flag, so it always reads false here, unaffected.)
+            !h.exited_without_process_exit.load(Ordering::Relaxed)
         } else {
             false
         }
@@ -559,6 +599,7 @@ fn watcher(
     error_log: std::path::PathBuf,
     port: u16,
     log_offset: u64,
+    exited_without_process_exit: Arc<AtomicBool>,
 ) {
     let svc = proc.service;
     let poll_interval = std::time::Duration::from_millis(100);
@@ -607,6 +648,10 @@ fn watcher(
                                      show excludedportrange protocol=tcp"
                                 )));
                             }
+                            // Mark this BEFORE sending — do_kill may run as
+                            // soon as the event lands, and it needs the flag
+                            // set the moment there's any chance it looks.
+                            exited_without_process_exit.store(true, Ordering::Relaxed);
                             let _ = tx.send(Event::PortUnavailable { service: svc, port });
                             return;
                         }
@@ -727,7 +772,17 @@ mod tests {
             health_stop_tx: None,
             health_join: None,
             became_ready: ready,
+            exited_without_process_exit: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// A fake handle simulating a watcher that already exited via its
+    /// bind-failure diagnosis path (sent `PortUnavailable`, not
+    /// `ProcessExit`) and left the handle behind.
+    fn fake_handle_exited_without_process_exit() -> ServiceHandles {
+        let mut h = fake_handle(false);
+        h.exited_without_process_exit = Arc::new(AtomicBool::new(true));
+        h
     }
 
     /// Review finding: `do_kill` used to gate the graceful-MySQL-shutdown
@@ -849,6 +904,79 @@ mod tests {
         );
     }
 
+    /// A handle whose watcher already exited via the bind-failure diagnosis
+    /// path (sent `PortUnavailable`, never `ProcessExit`) must be treated
+    /// exactly like no handle at all — `do_kill` has no other way to tell
+    /// `execute()` that a synthetic `ProcessExit` is needed, since nothing
+    /// else will ever resolve a pending `KillService` for this handle.
+    #[test]
+    fn do_kill_returns_false_when_the_handle_already_exited_without_a_process_exit() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = test_cfg(tmp.path());
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let log = SharedLog::new();
+        let mut executor = Executor::new(cfg, tx, log);
+        let state = AppState::new(test_cfg(tmp.path()));
+        executor
+            .handles
+            .insert(Service::Apache, fake_handle_exited_without_process_exit());
+
+        assert!(
+            !executor.do_kill(Service::Apache, &state),
+            "the watcher already sent PortUnavailable, not ProcessExit — nothing is coming"
+        );
+        assert!(
+            !executor.handles.contains_key(&Service::Apache),
+            "the stale entry must still be removed even though nothing was 'killed'"
+        );
+    }
+
+    /// Guards the load-bearing ordering itself: `do_kill` must read
+    /// `exited_without_process_exit` only AFTER joining the watcher thread,
+    /// not before. Uses a REAL thread (unlike `fake_handle`'s `watcher_join:
+    /// None`) that sleeps briefly and then sets the flag, simulating the
+    /// watcher still being mid-diagnosis (a log-tail file read) at the moment
+    /// `do_kill` is called. If the flag were read before the `join()` call —
+    /// e.g. after a future refactor hoists it up next to `handles.remove` —
+    /// this test fails: `do_kill` would observe `false` (too early) and
+    /// return `true`, exactly reintroducing the bug this whole fix closes,
+    /// with every other test in this file staying green.
+    #[test]
+    fn do_kill_reads_the_exit_flag_only_after_joining_the_watcher() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = test_cfg(tmp.path());
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let log = SharedLog::new();
+        let mut executor = Executor::new(cfg, tx, log);
+        let state = AppState::new(test_cfg(tmp.path()));
+
+        let (kill_tx, _kill_rx) = crossbeam_channel::bounded::<()>(1);
+        let exited_without_process_exit = Arc::new(AtomicBool::new(false));
+        let flag = exited_without_process_exit.clone();
+        let watcher_join = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            flag.store(true, Ordering::Relaxed);
+        });
+        executor.handles.insert(
+            Service::Apache,
+            ServiceHandles {
+                kill_tx,
+                watcher_join: Some(watcher_join),
+                health_stop_tx: None,
+                health_join: None,
+                became_ready: false,
+                exited_without_process_exit,
+            },
+        );
+
+        assert!(
+            !executor.do_kill(Service::Apache, &state),
+            "join() must block until the spawned thread sets the flag, so the \
+             post-join read must see true — a premature read would see false \
+             (the thread hasn't slept 50ms yet) and wrongly return true"
+        );
+    }
+
     /// The actual Finding B fix: `execute()`'s `KillService` arm must
     /// synthesize `Event::ProcessExit{exit_code: None}` when `do_kill` reports
     /// nothing was there to kill. This is what lets a service stuck in
@@ -879,6 +1007,41 @@ mod tests {
             ),
             "expected a synthetic ProcessExit{{exit_code: None}}, got {event:?}"
         );
+    }
+
+    /// The `PortUnavailable`-diagnosis case is its own regression, distinct
+    /// from "no handle at all": a stale handle IS present (the watcher never
+    /// cleaned it up), but the watcher already committed to sending
+    /// `PortUnavailable` instead of `ProcessExit` before it returned, so
+    /// nothing terminal is ever coming from it either. Before this fix,
+    /// `do_kill` treated "a handle exists" as "a real teardown is in
+    /// progress" regardless of which exit path produced it, which left a
+    /// service stuck in `Stopping` exactly like the no-handle case did.
+    #[test]
+    fn execute_synthesizes_process_exit_when_kill_finds_a_handle_that_already_exited_without_one() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = test_cfg(tmp.path());
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let log = SharedLog::new();
+        let mut executor = Executor::new(cfg, tx, log);
+        let state = AppState::new(test_cfg(tmp.path()));
+        executor
+            .handles
+            .insert(Service::Apache, fake_handle_exited_without_process_exit());
+
+        executor.execute(vec![SideEffect::KillService(Service::Apache)], &state);
+
+        let event = rx.try_recv().expect(
+            "execute must synthesize a ProcessExit -- the stale handle's watcher \
+             already sent PortUnavailable, not a terminal event",
+        );
+        assert!(matches!(
+            event,
+            Event::ProcessExit {
+                service: Service::Apache,
+                exit_code: None
+            }
+        ));
     }
 
     /// Complementary case: when a live handle DOES exist, `execute()` must not
