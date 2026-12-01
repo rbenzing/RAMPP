@@ -1,7 +1,6 @@
 use crate::events::Event;
 use crate::state::{
-    Service, APACHE_READY_TIMEOUT, HEALTH_CHECK_INTERVAL, HEALTH_ENDPOINT_PATH,
-    HEALTH_PROBE_TIMEOUT, MYSQL_READY_TIMEOUT, PHP_READY_TIMEOUT,
+    ready_timeout, Service, HEALTH_CHECK_INTERVAL, HEALTH_ENDPOINT_PATH, HEALTH_PROBE_TIMEOUT,
 };
 use crossbeam_channel::Sender;
 use std::io::{Read, Write};
@@ -171,12 +170,7 @@ pub fn check_php_ready(port: u16) -> bool {
 /// of the correlation decision: a later attempt can validly reallocate back
 /// to the exact same port this poller is watching.
 pub fn poll_until_ready(svc: Service, port: u16, attempt: u32, tx: Sender<Event>) {
-    let timeout = match svc {
-        Service::Apache => APACHE_READY_TIMEOUT,
-        Service::Mysql => MYSQL_READY_TIMEOUT,
-        Service::Php => PHP_READY_TIMEOUT,
-    };
-    poll_until_ready_with_timeout(svc, port, attempt, tx, timeout);
+    poll_until_ready_with_timeout(svc, port, attempt, tx, ready_timeout(svc));
 }
 
 /// Poll for service readiness with an explicit timeout — used directly by integration tests

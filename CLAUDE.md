@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Status
 
-RAMPP is a **Rust-based Windows x86-64 local development stack manager** (Apache + MySQL + PHP). Implementation is complete. Read `BRIEF.md`, and `AGENTS.md` before making changes.
+RAMPP is a **Rust-based Windows x86-64 local development stack manager** (Apache + MySQL + PHP). Implementation is complete. Read `docs/BRIEF.md`, and `.claude/AGENTS.md` before making changes.
 
 ## Commands
 
@@ -56,10 +56,19 @@ Every service process **must** be attached to a Windows Job Object at spawn time
 
 `rampp.toml` is the source of truth. All writes must follow: write temp file → `fsync` → atomic rename. Invalid configs are rejected entirely; the last valid config is always preserved.
 
+Config files are RAMPP-owned only if they carry their generation marker. A marked
+file is regenerated whenever its rendered content changes; the previous content is
+kept alongside as `.bak`. A file without its marker is user-owned and is never
+written — if a port must move and the file cannot be rewritten, the service fails
+with an error naming the file.
+
+Port allocation belongs to the reducer (`allocate_port`), never the executor. The
+executor verifies the reducer's choice and reports failure via `PortUnavailable`.
+
 ### Readiness Contracts
 
 - **Apache READY:** TCP port bound + HTTP 200–399 + Apache signature in response (timeout: 3s)
-- **MySQL READY:** TCP connect success + MySQL protocol handshake (timeout: 5s)
+- **MySQL READY:** TCP connect success + MySQL protocol handshake (timeout: 60s — startup validates every tablespace and may run crash recovery; see `MYSQL_READY_TIMEOUT`)
 - **PHP READY:** TCP connect to FastCGI port succeeds (timeout: 5s)
 
 Health checks run every 2s (TICK). Three consecutive failures → `HEALTH_CHECK_FAIL`.
@@ -126,6 +135,7 @@ desired_state.php: DesiredServiceState
 | `src/health.rs` | Apache HTTP + MySQL TCP + PHP TCP readiness/health checks |
 | `src/php_conf.rs` | `php.ini` generation for PHP-CGI |
 | `src/config.rs` | `rampp.toml` load/validate + atomic write helper |
+| `src/provision.rs` | Renders every managed config file from the port ledger; marker-gated, diff-driven writes |
 | `src/paths.rs` | Install directory contract + path validation |
 | `src/logger.rs` | Bounded ring buffer for log lines |
 | `src/tray.rs` | Windows system tray (tray-item crate) |
