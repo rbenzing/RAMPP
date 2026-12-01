@@ -41,6 +41,10 @@ struct ServiceHandles {
     /// real event already in flight and land a second, spurious terminal
     /// event on whatever the first one already resolved.
     exited_without_process_exit: Arc<AtomicBool>,
+    /// This spawn's error log and its length captured just before spawning, so
+    /// only lines this attempt wrote are ever reported. `None` for the
+    /// placeholder handle `start_health_check` creates without a spawn.
+    error_log_since: Option<(std::path::PathBuf, u64)>,
 }
 
 /// Executor translates SideEffects into real I/O. Owns all live process/thread handles.
@@ -122,6 +126,7 @@ impl Executor {
                 health_join: None,
                 became_ready: false,
                 exited_without_process_exit: Arc::new(AtomicBool::new(false)),
+                error_log_since: None,
             }
         });
         // The event loop calls this exactly when `svc` first transitions to
@@ -196,6 +201,7 @@ impl Executor {
                 let tx = self.tx.clone();
                 let exited_without_process_exit = Arc::new(AtomicBool::new(false));
                 let watcher_flag = exited_without_process_exit.clone();
+                let error_log_since = Some((error_log.clone(), log_offset));
                 let join = std::thread::spawn(move || {
                     watcher(proc, tx, kill_rx, error_log, port, log_offset, watcher_flag)
                 });
@@ -208,6 +214,7 @@ impl Executor {
                         health_join: None,
                         became_ready: false,
                         exited_without_process_exit,
+                        error_log_since,
                     },
                 );
             }
@@ -374,6 +381,11 @@ impl Executor {
                 }
             }
 
+            // Decided before the kill: a watcher that has already finished saw
+            // the process exit on its own and reported the log tail itself.
+            let killing_before_ready =
+                !h.became_ready && h.watcher_join.as_ref().is_some_and(|j| !j.is_finished());
+
             // Signal watcher to kill its process tree. A no-op if the watcher
             // already returned above (natural exit): the channel's receiver is
             // gone, this send fails harmlessly, and the Job Object it would
@@ -387,6 +399,20 @@ impl Executor {
             // if the watcher already finished above.
             if let Some(join) = h.watcher_join {
                 let _ = join.join();
+            }
+
+            if killing_before_ready {
+                if let Some((path, offset)) = &h.error_log_since {
+                    self.log.push(match read_log_tail_from(path, *offset, 10) {
+                        Some(tail) => format!(
+                            "{svc}: killed before it became ready — last lines it logged:\n{tail}"
+                        ),
+                        None => format!(
+                            "{svc}: killed before it became ready — it wrote nothing to {}",
+                            path.display()
+                        ),
+                    });
+                }
             }
 
             // Checked only now, AFTER the join above: reading this any earlier
@@ -773,6 +799,7 @@ mod tests {
             health_join: None,
             became_ready: ready,
             exited_without_process_exit: Arc::new(AtomicBool::new(false)),
+            error_log_since: None,
         }
     }
 
@@ -966,6 +993,7 @@ mod tests {
                 health_join: None,
                 became_ready: false,
                 exited_without_process_exit,
+                error_log_since: None,
             },
         );
 
@@ -975,6 +1003,114 @@ mod tests {
              post-join read must see true — a premature read would see false \
              (the thread hasn't slept 50ms yet) and wrongly return true"
         );
+    }
+
+    /// A handle whose watcher is still alive — blocked until `do_kill` signals
+    /// it, exactly like a real watcher supervising a process that is still
+    /// starting. `error_log_since` points at a log whose earlier content
+    /// belongs to a previous run.
+    fn live_handle_with_log(ready: bool, log: &Path, offset: u64) -> ServiceHandles {
+        let (kill_tx, kill_rx) = crossbeam_channel::bounded::<()>(1);
+        let watcher_join = std::thread::spawn(move || {
+            let _ = kill_rx.recv();
+        });
+        ServiceHandles {
+            kill_tx,
+            watcher_join: Some(watcher_join),
+            health_stop_tx: None,
+            health_join: None,
+            became_ready: ready,
+            exited_without_process_exit: Arc::new(AtomicBool::new(false)),
+            error_log_since: Some((log.to_path_buf(), offset)),
+        }
+    }
+
+    fn write_two_run_log(dir: &Path) -> (std::path::PathBuf, u64) {
+        let log = dir.join("mysql_error.log");
+        std::fs::write(&log, "previous run: ready for connections\n").unwrap();
+        let offset = std::fs::metadata(&log).unwrap().len();
+        let mut f = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+        std::io::Write::write_all(&mut f, b"InnoDB initialization has ended.\n").unwrap();
+        (log, offset)
+    }
+
+    /// Killing a process that never became ready (a readiness timeout, or a
+    /// stop during Starting) used to leave no trace of what the service was
+    /// doing — the watcher only reads the error log on a natural non-zero exit.
+    /// The tail this attempt wrote is the only evidence of where it got stuck.
+    #[test]
+    fn killing_a_live_process_that_never_became_ready_reports_this_attempts_log_tail() {
+        let tmp = TempDir::new().unwrap();
+        let (log_path, offset) = write_two_run_log(tmp.path());
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let log = SharedLog::new();
+        let mut executor = Executor::new(test_cfg(tmp.path()), tx, log.clone());
+        let state = AppState::new(test_cfg(tmp.path()));
+        executor.handles.insert(
+            Service::Mysql,
+            live_handle_with_log(false, &log_path, offset),
+        );
+
+        executor.do_kill(Service::Mysql, &state);
+
+        let lines = log.tail(50).join("\n");
+        assert!(
+            lines.contains("killed before it became ready")
+                && lines.contains("InnoDB initialization has ended."),
+            "must report this attempt's log tail, got:\n{lines}"
+        );
+        assert!(
+            !lines.contains("previous run"),
+            "must not attribute an earlier run's log lines to this attempt, got:\n{lines}"
+        );
+    }
+
+    #[test]
+    fn killing_a_process_that_became_ready_reports_no_log_tail() {
+        let tmp = TempDir::new().unwrap();
+        let (log_path, offset) = write_two_run_log(tmp.path());
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let log = SharedLog::new();
+        let mut executor = Executor::new(test_cfg(tmp.path()), tx, log.clone());
+        let state = AppState::new(test_cfg(tmp.path()));
+        // Apache: avoids do_kill's MySQL-only graceful mysqladmin attempt.
+        executor.handles.insert(
+            Service::Apache,
+            live_handle_with_log(true, &log_path, offset),
+        );
+
+        executor.do_kill(Service::Apache, &state);
+
+        assert!(
+            log.tail(50).is_empty(),
+            "a normal stop of a healthy service is not a diagnostic event, got: {:?}",
+            log.tail(50)
+        );
+    }
+
+    /// A watcher that already finished saw the process exit on its own and
+    /// already posted the tail itself (non-zero exit) — repeating it here would
+    /// duplicate it in the log panel.
+    #[test]
+    fn killing_a_handle_whose_watcher_already_finished_reports_no_log_tail() {
+        let tmp = TempDir::new().unwrap();
+        let (log_path, offset) = write_two_run_log(tmp.path());
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let log = SharedLog::new();
+        let mut executor = Executor::new(test_cfg(tmp.path()), tx, log.clone());
+        let state = AppState::new(test_cfg(tmp.path()));
+        let mut h = fake_handle(false);
+        let done = std::thread::spawn(|| {});
+        while !done.is_finished() {
+            std::thread::yield_now();
+        }
+        h.watcher_join = Some(done);
+        h.error_log_since = Some((log_path, offset));
+        executor.handles.insert(Service::Mysql, h);
+
+        executor.do_kill(Service::Mysql, &state);
+
+        assert!(log.tail(50).is_empty(), "got: {:?}", log.tail(50));
     }
 
     /// The actual Finding B fix: `execute()`'s `KillService` arm must

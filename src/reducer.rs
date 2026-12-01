@@ -158,12 +158,18 @@ pub fn reducer(mut state: AppState, event: Event) -> (AppState, Vec<SideEffect>)
                     "{svc}: ignoring stale readiness timeout for port {port}"
                 )));
             } else {
+                // The process is still alive here — RAMPP is giving up on a slow
+                // start, not reporting a crash. Say so, or a start that has
+                // outgrown its budget looks like a bug in the service itself.
+                let secs = crate::state::ready_timeout(svc).as_secs();
+                let reason =
+                    format!("not ready on port {port} after {secs}s — killed while still starting");
                 crash_and_retry(
                     &mut state,
                     svc,
                     &mut effects,
-                    format!("readiness timeout on port {port}"),
-                    format!("{svc}: crashed (readiness timeout on port {port})"),
+                    reason.clone(),
+                    format!("{svc}: {reason}"),
                 );
             }
         }
@@ -606,7 +612,7 @@ fn crash_and_retry(
 ) {
     state.service_mut(svc).state = ServiceState::Crashed;
     state.clear_started_at(svc);
-    state.service_mut(svc).last_error = Some(last_error);
+    state.service_mut(svc).last_error = Some(last_error.clone());
     effects.push(SideEffect::StopHealthCheck(svc));
     effects.push(SideEffect::KillService(svc));
     effects.push(SideEffect::LogEvent(crashed_log));
@@ -628,7 +634,8 @@ fn crash_and_retry(
         } else {
             state.service_mut(svc).state = ServiceState::Error;
             state.clear_started_at(svc);
-            state.service_mut(svc).last_error = Some("max retries exceeded".to_string());
+            state.service_mut(svc).last_error =
+                Some(format!("max retries exceeded — last failure: {last_error}"));
             state.ports.release(svc);
             effects.push(SideEffect::LogEvent(format!(
                 "{svc}: max retries exceeded → Error"
@@ -901,6 +908,31 @@ mod tests {
         assert!(!effects
             .iter()
             .any(|e| matches!(e, SideEffect::ScheduleRetry { .. })));
+    }
+
+    /// The Error state is where the user finally looks — overwriting the
+    /// failure cause with a bare "max retries exceeded" threw away the one
+    /// fact they needed.
+    #[test]
+    fn max_retries_exceeded_keeps_the_last_failure_cause() {
+        let mut state = make_state();
+        set_state(&mut state, Service::Apache, ServiceState::Running);
+        state.apache.desired = DesiredServiceState::Running;
+        state.apache.retry_count = MAX_RETRIES;
+
+        let (new_state, _) = reducer(
+            state,
+            Event::ProcessExit {
+                service: Service::Apache,
+                exit_code: Some(1),
+            },
+        );
+        let err = new_state.apache.last_error.as_deref().unwrap();
+        assert!(err.contains("max retries exceeded"), "got: {err}");
+        assert!(
+            err.contains("exited unexpectedly (code Some(1))"),
+            "the cause of the final failure must survive into Error, got: {err}"
+        );
     }
 
     // ── Invariants ────────────────────────────────────────────────────────
@@ -1894,6 +1926,49 @@ mod tests {
         assert!(effects
             .iter()
             .any(|e| matches!(e, SideEffect::ScheduleRetry { .. })));
+    }
+
+    /// A readiness timeout fires while the process is still alive — it is RAMPP
+    /// giving up on a slow start, not the service crashing. Calling it a crash
+    /// hid a MySQL whose startup had outgrown the readiness budget behind what
+    /// looked like a mysqld bug, so the error must say what actually happened.
+    #[test]
+    fn readiness_timeout_error_says_the_service_was_still_starting_not_crashed() {
+        let mut state = make_state();
+        state.mysql.desired = DesiredServiceState::Running;
+        let (state, _) = reducer(state, Event::StartService(Service::Mysql));
+        let port = state.ports.assigned(Service::Mysql).unwrap();
+        let attempt = state.ports.current_attempt(Service::Mysql);
+        let (state, effects) = reducer(
+            state,
+            Event::ReadinessTimeout {
+                service: Service::Mysql,
+                port,
+                attempt,
+            },
+        );
+
+        let err = state.mysql.last_error.as_deref().unwrap();
+        let secs = crate::state::ready_timeout(Service::Mysql).as_secs();
+        assert!(
+            err.contains(&format!("not ready on port {port} after {secs}s")),
+            "error must name the port and the budget that ran out, got: {err}"
+        );
+        assert!(
+            err.contains("still starting"),
+            "error must say the process was alive, got: {err}"
+        );
+        let logged: Vec<&String> = effects
+            .iter()
+            .filter_map(|e| match e {
+                SideEffect::LogEvent(m) => Some(m),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !logged.iter().any(|m| m.contains("crashed")),
+            "a readiness timeout is not a crash, got: {logged:?}"
+        );
     }
 
     #[test]

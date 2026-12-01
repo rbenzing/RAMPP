@@ -368,8 +368,23 @@ pub const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 /// costs `HEALTH_PROBE_TIMEOUT`. Three seconds left no room for a retry, so a slow
 /// start was being reported as a crash.
 pub const APACHE_READY_TIMEOUT: Duration = Duration::from_secs(10);
-pub const MYSQL_READY_TIMEOUT: Duration = Duration::from_secs(5);
+/// MySQL's startup time grows with the data directory: it validates every
+/// tablespace on each start (~7s for ~200 tablespaces measured on a dev box) and
+/// runs crash recovery after an unclean stop (~13s). Expiring this budget kills
+/// mysqld uncleanly, which makes the NEXT start slower still — a 5s budget turned
+/// one slow start into a permanent crash loop. A genuine exit is reported at once
+/// by the process watcher, so this only bounds a mysqld that is alive but silent.
+pub const MYSQL_READY_TIMEOUT: Duration = Duration::from_secs(60);
 pub const PHP_READY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a freshly spawned service may take to pass its readiness check.
+pub fn ready_timeout(svc: Service) -> Duration {
+    match svc {
+        Service::Apache => APACHE_READY_TIMEOUT,
+        Service::Mysql => MYSQL_READY_TIMEOUT,
+        Service::Php => PHP_READY_TIMEOUT,
+    }
+}
 pub const HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 pub const HEALTH_FAIL_THRESHOLD: u32 = 3;
 

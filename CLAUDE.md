@@ -68,7 +68,7 @@ executor verifies the reducer's choice and reports failure via `PortUnavailable`
 ### Readiness Contracts
 
 - **Apache READY:** TCP port bound + HTTP 200–399 + Apache signature in response (timeout: 3s)
-- **MySQL READY:** TCP connect success + MySQL protocol handshake (timeout: 5s)
+- **MySQL READY:** TCP connect success + MySQL protocol handshake (timeout: 60s — startup validates every tablespace and may run crash recovery; see `MYSQL_READY_TIMEOUT`)
 - **PHP READY:** TCP connect to FastCGI port succeeds (timeout: 5s)
 
 Health checks run every 2s (TICK). Three consecutive failures → `HEALTH_CHECK_FAIL`.
