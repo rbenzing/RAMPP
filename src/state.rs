@@ -266,6 +266,9 @@ pub struct AppState {
     /// Set when phpMyAdmin is toggled on; cleared and acted on when Apache next becomes Ready.
     /// Ensures the browser opens with the correct port after Apache restarts.
     pub open_phpmyadmin_on_apache_ready: bool,
+    /// Why the installed Visual C++ runtime will not do, if it will not. Checked
+    /// once at startup, before the event loop exists.
+    pub vc_runtime_warning: Option<String>,
 }
 
 impl AppState {
@@ -279,6 +282,7 @@ impl AppState {
             phpmyadmin_enabled: false,
             phpmyadmin_dir_exists: false,
             open_phpmyadmin_on_apache_ready: false,
+            vc_runtime_warning: None,
         }
     }
 

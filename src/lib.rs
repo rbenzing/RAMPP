@@ -13,6 +13,7 @@ pub mod process;
 pub mod provision;
 pub mod reducer;
 pub mod state;
+pub mod vc_runtime;
 
 // Internal modules only needed to satisfy transitive dependencies of the above.
 pub mod executor;

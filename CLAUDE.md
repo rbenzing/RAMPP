@@ -137,6 +137,7 @@ desired_state.php: DesiredServiceState
 | `src/config.rs` | `rampp.toml` load/validate + atomic write helper |
 | `src/provision.rs` | Renders every managed config file from the port ledger; marker-gated, diff-driven writes |
 | `src/paths.rs` | Install directory contract + path validation |
+| `src/vc_runtime.rs` | Startup check for a missing or outdated Visual C++ runtime |
 | `src/logger.rs` | Bounded ring buffer for log lines |
 | `src/tray.rs` | Windows system tray (tray-item crate) |
 | `src/ui.rs` | egui window (service status, start/stop, log tail) |

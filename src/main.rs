@@ -16,6 +16,7 @@ mod reducer;
 mod state;
 mod tray;
 mod ui;
+mod vc_runtime;
 
 use config::{load_config, write_default_config};
 use events::Event;
@@ -115,6 +116,7 @@ fn main() {
     app_state.apache.desired = persisted.apache_desired;
     app_state.mysql.desired = persisted.mysql_desired;
     app_state.php.desired = persisted.php_desired;
+    app_state.vc_runtime_warning = vc_runtime::check(&config);
 
     // phpMyAdmin cannot be enabled without an install to point at.
     let phpmyadmin_dir = config.install_dir.join("phpmyadmin");
@@ -217,6 +219,7 @@ fn main() {
         app_state.mysql.desired = DesiredServiceState::Stopped;
     }
 
+    let vc_runtime_warning = app_state.vc_runtime_warning.clone();
     let shared_state = Arc::new(Mutex::new(app_state.clone()));
     let shared_state_writer = shared_state.clone();
 
@@ -238,6 +241,9 @@ fn main() {
     });
 
     let log = SharedLog::new();
+    if let Some(warning) = &vc_runtime_warning {
+        log.push(format!("WARNING: {warning}"));
+    }
     let log_for_ui = log.clone();
 
     // Channel: tray → show egui window

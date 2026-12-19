@@ -53,6 +53,18 @@ impl eframe::App for RampApp {
             ui.heading("RAMPP");
             ui.separator();
 
+            if let Some(warning) = &state.vc_runtime_warning {
+                ui.colored_label(egui::Color32::YELLOW, format!("⚠ {warning}"));
+                if ui
+                    .button("↗ Download from Microsoft")
+                    .on_hover_text(crate::vc_runtime::DOWNLOAD_URL)
+                    .clicked()
+                {
+                    open_in_browser(crate::vc_runtime::DOWNLOAD_URL);
+                }
+                ui.separator();
+            }
+
             let mysql_running = state.mysql.state == ServiceState::Running;
             let php_running = state.php.state == ServiceState::Running;
             let apache_running = state.apache.state == ServiceState::Running;
