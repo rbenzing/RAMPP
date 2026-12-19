@@ -46,11 +46,11 @@
 | Requirement | Notes |
 |---|---|
 | Windows 10/11 x64 | Only supported platform |
-| [Apache HTTP Server 2.4 (Win64, VS17)](https://www.apachelounge.com/download/) | From Apache Lounge |
+| [Apache HTTP Server 2.4 (Win64, VS18)](https://www.apachelounge.com/download/) | From Apache Lounge |
 | [MySQL 9.x Community (ZIP)](https://dev.mysql.com/downloads/mysql/) | ZIP archive, not installer |
 | [PHP 8.x Thread Safe (ZIP)](https://windows.php.net/download/) | TS x64 ZIP — required for PHP-CGI FastCGI |
 | [phpMyAdmin (ZIP)](https://www.phpmyadmin.net/downloads/) | Optional — enables the built-in admin toggle |
-| [Visual C++ Redistributable 2022 x64](https://aka.ms/vs/17/release/vc_redist.x64.exe) | Required by Apache Lounge builds |
+| [Visual C++ v14 Redistributable x64 (latest)](https://aka.ms/vc14/vc_redist.x64.exe) | Required by Apache, MySQL and PHP |
 
 ---
 
@@ -119,7 +119,10 @@ C:\rampp\
 
 ### 3. Install the Visual C++ Redistributable
 
-Run `vc_redist.x64.exe` if you haven't already.
+Download and run the latest [`vc_redist.x64.exe`](https://aka.ms/vc14/vc_redist.x64.exe), even if
+you already have an older version: it must be at least as new as the tools Apache, MySQL
+and PHP were built with. RAMPP checks this at startup and shows a warning if it is missing
+or too old.
 
 ### 4. Run RAMPP
 
@@ -226,6 +229,7 @@ STATE + EVENT → NEW STATE + SIDE EFFECTS
 | PHP conf | `php_conf.rs` | Generate `php.ini` for PHP-CGI |
 | phpMyAdmin conf | `phpmyadmin_conf.rs` | Generate `phpmyadmin.conf` and `config.inc.php` |
 | Provisioning | `provision.rs` | Marker-gated, diff-driven reconciler for every managed config file |
+| VC++ runtime | `vc_runtime.rs` | Startup check for a missing or outdated Visual C++ runtime |
 | Tray | `tray.rs` | Windows system tray |
 | UI | `ui.rs` | egui status window |
 

@@ -165,11 +165,11 @@ jobs:
             ## Installation
 
             1. Download `rampp-${{ github.ref_name }}-windows-x64.exe` and place it at `C:\rampp\rampp.exe`
-            2. Extract [Apache 2.4 (Win64, VS17)](https://www.apachelounge.com/download/) into `C:\rampp\apache\`
+            2. Extract [Apache 2.4 (Win64, VS18)](https://www.apachelounge.com/download/) into `C:\rampp\apache\`
             3. Extract [MySQL 9.x (ZIP)](https://dev.mysql.com/downloads/mysql/) into `C:\rampp\mysql\`
             4. Extract [PHP 8.x Thread Safe (ZIP)](https://windows.php.net/download/) into `C:\rampp\php\` so `php-cgi.exe` ends up at `C:\rampp\php\php-cgi.exe`
             5. Optional — extract [phpMyAdmin](https://www.phpmyadmin.net/downloads/) into `C:\rampp\phpmyadmin\` to enable the built-in admin toggle
-            6. Install [Visual C++ Redistributable 2022 x64](https://aka.ms/vs/17/release/vc_redist.x64.exe)
+            6. Install the latest [Visual C++ v14 Redistributable x64](https://aka.ms/vc14/vc_redist.x64.exe)
             7. Run `rampp.exe` — first-launch provisioning is automatic
 
             Verify the download with the `.sha256` file:
