@@ -77,36 +77,30 @@ $cfg['CheckConfigurationPermissions'] = false;
     )
 }
 
-fn splitmix64(x: u64) -> u64 {
-    let mut z = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    z ^ (z >> 31)
-}
-
-/// 32 hex characters for phpMyAdmin's `blowfish_secret`.
+/// 32 hex characters (128 random bits) for phpMyAdmin's `blowfish_secret`, drawn
+/// from the Windows system CSPRNG.
 ///
-/// The previous implementation produced 16 hex chars and mirrored them, so the
-/// second half was fully determined by the first. This mixes an OS-seeded
-/// `RandomState` hash, the epoch nanos, the pid, and a stack address (ASLR)
-/// through splitmix64, and derives the low half from the high half plus
-/// independent inputs so the two are not equal.
+/// Panics if the system RNG fails: there is no safe fallback for a secret, and
+/// std's own `RandomState` treats the same failure as fatal.
 pub fn generate_blowfish_secret() -> String {
-    use std::collections::hash_map::RandomState;
-    use std::hash::{BuildHasher, Hasher};
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use windows::Win32::Security::Cryptography::{
+        BCryptGenRandom, BCRYPT_ALG_HANDLE, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+    };
 
-    let os_seed = RandomState::new().build_hasher().finish();
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
-    let pid = u64::from(std::process::id());
-    let stack_addr = &os_seed as *const u64 as u64;
+    let mut bytes = [0u8; 16];
+    // SAFETY: `bytes` is a valid writable buffer for the duration of the call, and
+    // a null algorithm handle is what BCRYPT_USE_SYSTEM_PREFERRED_RNG requires.
+    unsafe {
+        BCryptGenRandom(
+            BCRYPT_ALG_HANDLE::default(),
+            &mut bytes,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    }
+    .ok()
+    .expect("Windows system random number generator failed");
 
-    let hi = splitmix64(os_seed ^ nanos);
-    let lo = splitmix64(pid.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ stack_addr ^ hi);
-    format!("{hi:016x}{lo:016x}")
+    format!("{:032x}", u128::from_be_bytes(bytes))
 }
 
 /// Content of `phpmyadmin.conf` when phpMyAdmin is disabled. A marker-only file
