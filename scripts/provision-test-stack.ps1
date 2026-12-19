@@ -27,10 +27,16 @@ function Expand-Into {
     Remove-Item -Recurse -Force $staging
 }
 
+# MySQL and phpMyAdmin archives wrap everything in a folder named after the zip
+# itself (mysql-9.7.4.1-winx64.zip -> mysql-9.7.4.1-winx64\), so the prefix is
+# derived from the file name rather than pinned to one version.
+$mysqlZip = Get-ChildItem "$sources\mysql-*.zip"      | Select-Object -First 1
+$pmaZip   = Get-ChildItem "$sources\phpMyAdmin-*.zip" | Select-Object -First 1
+
 Expand-Into (Get-ChildItem "$sources\httpd-*.zip"       | Select-Object -First 1).FullName (Join-Path $Dest 'apache')     'Apache24'
-Expand-Into (Get-ChildItem "$sources\mysql-*.zip"       | Select-Object -First 1).FullName (Join-Path $Dest 'mysql')      'mysql-9.7.0-winx64'
+Expand-Into $mysqlZip.FullName                                                     (Join-Path $Dest 'mysql')      $mysqlZip.BaseName
 Expand-Into (Get-ChildItem "$sources\php-*.zip"         | Select-Object -First 1).FullName (Join-Path $Dest 'php')        ''
-Expand-Into (Get-ChildItem "$sources\phpMyAdmin-*.zip"  | Select-Object -First 1).FullName (Join-Path $Dest 'phpmyadmin') 'phpMyAdmin-5.2.3-english'
+Expand-Into $pmaZip.FullName                                                       (Join-Path $Dest 'phpmyadmin') $pmaZip.BaseName
 
 # The official Apache Lounge zip ships its own working sample conf at exactly
 # apache\conf\httpd.conf. Neither the MySQL nor PHP zip ships an equivalent
