@@ -1,6 +1,6 @@
 [package]
 name = "rampp"
-version = "1.5.4"
+version = "1.5.5"
 edition = "2021"
 description = "Deterministic local dev stack manager for Windows (Apache + MySQL + PHP + PHPMyAdmin)"
 license = "GPL-3.0-only"
@@ -16,7 +16,8 @@ toml = "0.8"
 crossbeam-channel = "0.5"
 log = "0.4"
 env_logger = "0.11"
-ureq = "2"
+# No TLS: the only HTTP client use is the loopback Apache health probe.
+ureq = { version = "2", default-features = false }
 eframe = "0.27"
 egui = "0.27"
 tray-item = "0.9"
@@ -31,6 +32,7 @@ features = [
     "Win32_System_Console",
     "Win32_Networking_WinSock",
     "Win32_Security",
+    "Win32_Security_Cryptography",
     "Win32_System_IO",
     "Win32_UI_WindowsAndMessaging",
 ]

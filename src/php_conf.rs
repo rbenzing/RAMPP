@@ -145,9 +145,7 @@ session.referer_check =
 session.cache_limiter = nocache
 session.cache_expire = 180
 session.use_trans_sid = 0
-session.sid_length = 26
 session.trans_sid_tags = "a=href,area=href,frame=src,form="
-session.sid_bits_per_character = 5
 "#,
         ext_dir = ext_dir_s,
         logs_dir = logs_dir,
@@ -237,6 +235,17 @@ mod tests {
             ini.contains("\nextension=mbstring\n"),
             "mbstring must be enabled for phpMyAdmin"
         );
+    }
+
+    #[test]
+    fn omits_session_id_settings_deprecated_in_php_8_4() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = test_cfg(tmp.path());
+        let ini = generate_php_ini_with_port(&cfg, cfg.mysql.port);
+        // PHP 8.4+ logs a deprecation on every start when either is set, and
+        // PHP's defaults already give a 128-bit session ID.
+        assert!(!ini.contains("session.sid_length"));
+        assert!(!ini.contains("session.sid_bits_per_character"));
     }
 
     #[test]
